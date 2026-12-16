@@ -1,0 +1,1469 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Compose Runtime Internals Visualizer</title>
+  <script src="https://www.gstatic.com/antigravity/web/dev/tailwindcss.min.js"></script>
+  <style>
+    .code-line {
+      display: flex;
+      gap: 0.5rem;
+      padding: 1px 8px;
+      border-left: 3px solid transparent;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 12px;
+      line-height: 1.45;
+      white-space: pre;
+    }
+    .code-line.active {
+      background: color-mix(in srgb, var(--primary) 16%, transparent);
+      border-left-color: var(--primary);
+    }
+    .slot-flash-read {
+      outline: 2px solid var(--chart-1);
+      background: color-mix(in srgb, var(--chart-1) 14%, transparent);
+    }
+    .slot-flash-hit {
+      outline: 2px solid var(--success);
+      background: color-mix(in srgb, var(--success) 16%, transparent);
+    }
+    .slot-flash-write {
+      outline: 2px solid var(--warning);
+      background: color-mix(in srgb, var(--warning) 18%, transparent);
+    }
+    .slot-flash-remove {
+      outline: 2px solid var(--error);
+      background: color-mix(in srgb, var(--error) 16%, transparent);
+    }
+    .pill-active {
+      background: var(--primary);
+      color: var(--primary-foreground);
+      border-color: var(--primary);
+    }
+  </style>
+</head>
+<body class="bg-[var(--background)] text-[var(--foreground)] antialiased m-0 p-3 sm:p-4">
+  <div class="max-w-[1600px] mx-auto space-y-3 min-w-0">
+
+    <!-- Header & Quick Scenarios -->
+    <header class="bg-[var(--card)] border border-[var(--border)] rounded-lg p-3 space-y-3">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <div class="min-w-0">
+          <h1 class="text-base sm:text-lg font-semibold tracking-tight">Jetpack Compose Runtime Internals Visualizer</h1>
+          <p class="text-xs text-[var(--muted-foreground)]">
+            Step through <code class="text-[var(--code-foreground)]">CompositionImpl</code>, <code class="text-[var(--code-foreground)]">ComposerImpl</code>, <code class="text-[var(--code-foreground)]">SlotTable</code>, <code class="text-[var(--code-foreground)]">ChangeList</code>, <code class="text-[var(--code-foreground)]">RememberEventDispatcher</code>, and live stacks.
+          </p>
+        </div>
+        <div class="flex items-center gap-2 text-xs">
+          <button id="btnArchitecture" class="px-2.5 py-1.5 rounded border border-[var(--border)] bg-[var(--content)] hover:border-[var(--primary)] font-medium transition">
+            Class Wiring Diagram
+          </button>
+          <button id="btnResetAll" class="px-2.5 py-1.5 rounded border border-[var(--border)] bg-[var(--content)] hover:border-[var(--error)] font-medium transition">
+            Reset All
+          </button>
+        </div>
+      </div>
+
+      <!-- Scenario Presets -->
+      <div class="flex items-center gap-1.5 overflow-x-auto pb-1 whitespace-nowrap text-xs" id="presetBar">
+        <button data-preset="initial" class="preset-btn px-2.5 py-1.5 rounded border border-[var(--border)] bg-[var(--content)] font-medium transition">
+          1. Initial setContent()
+        </button>
+        <button data-preset="same_keys" class="preset-btn px-2.5 py-1.5 rounded border border-[var(--border)] bg-[var(--content)] font-medium transition">
+          2. Recompose: Same Keys (Cache Hit)
+        </button>
+        <button data-preset="single_key" class="preset-btn px-2.5 py-1.5 rounded border border-[var(--border)] bg-[var(--content)] font-medium transition">
+          3. Recompose: Single Key Changed (userId)
+        </button>
+        <button data-preset="diff_key" class="preset-btn px-2.5 py-1.5 rounded border border-[var(--border)] bg-[var(--content)] font-medium transition">
+          4. Recompose: Different Key Changed (filter)
+        </button>
+        <button data-preset="branch_abandon" class="preset-btn px-2.5 py-1.5 rounded border border-[var(--border)] bg-[var(--content)] font-medium transition">
+          5. Branch Removal + Abandon / Dispose
+        </button>
+      </div>
+
+      <!-- Interactive Custom State Playground -->
+      <div class="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[var(--card-border)] text-xs">
+        <div class="flex flex-wrap items-center gap-2">
+          <span class="font-semibold text-[var(--muted-foreground)]">Custom Inputs:</span>
+          <label class="flex items-center gap-1">
+            <span class="text-[var(--muted-foreground)]">userId</span>
+            <select id="inputUserId" class="bg-[var(--content)] border border-[var(--border)] rounded px-2 py-1 text-xs">
+              <option value="alice">"alice"</option>
+              <option value="bob">"bob"</option>
+              <option value="carol">"carol"</option>
+            </select>
+          </label>
+          <label class="flex items-center gap-1">
+            <span class="text-[var(--muted-foreground)]">filter</span>
+            <select id="inputFilter" class="bg-[var(--content)] border border-[var(--border)] rounded px-2 py-1 text-xs">
+              <option value="active">"active"</option>
+              <option value="archived">"archived"</option>
+              <option value="admin">"admin"</option>
+            </select>
+          </label>
+          <label class="flex items-center gap-1.5 cursor-pointer select-none px-2 py-1 rounded bg-[var(--content)] border border-[var(--border)]">
+            <input id="inputShowBadge" type="checkbox" checked class="accent-[var(--primary)]" />
+            <span>showBadge</span>
+          </label>
+          <button id="btnIncClicks" class="px-2 py-1 rounded border border-[var(--border)] bg-[var(--content)] hover:border-[var(--primary)] font-mono">
+            clicks++ (<span id="clicksReadout">0</span>)
+          </button>
+        </div>
+        <div class="flex flex-wrap items-center gap-1.5">
+          <button id="btnRunRecompose" class="px-2.5 py-1 rounded bg-[var(--primary)] text-[var(--primary-foreground)] font-medium hover:opacity-90">
+            Run recompose()
+          </button>
+          <button id="btnRunAbandon" class="px-2.5 py-1 rounded border border-[var(--warning)] text-[var(--warning)] bg-[var(--content)] font-medium hover:opacity-90">
+            Simulate abandonChanges()
+          </button>
+          <button id="btnRunDispose" class="px-2.5 py-1 rounded border border-[var(--error)] text-[var(--error)] bg-[var(--content)] font-medium hover:opacity-90">
+            Simulate dispose()
+          </button>
+        </div>
+      </div>
+    </header>
+
+    <!-- Collapsible Architecture Diagram Modal/Panel -->
+    <section id="archPanel" class="hidden bg-[var(--card)] border border-[var(--border)] rounded-lg p-3 text-xs space-y-2">
+      <div class="flex items-center justify-between">
+        <h2 class="font-semibold text-sm">How <code class="font-mono">CompositionImpl</code> Internally Wires All Classes</h2>
+        <button id="btnCloseArch" class="px-2 py-1 rounded border border-[var(--border)] hover:border-[var(--primary)]">Close</button>
+      </div>
+      <div class="overflow-x-auto">
+        <svg viewBox="0 0 920 265" class="w-full min-w-[700px] h-auto">
+          <defs>
+            <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="currentColor" />
+            </marker>
+          </defs>
+          <!-- CompositionImpl -->
+          <rect x="12" y="16" width="215" height="232" rx="8" fill="var(--content)" stroke="var(--primary)" stroke-width="1.5" />
+          <text x="24" y="38" fill="var(--foreground)" font-size="13" font-weight="700">CompositionImpl</text>
+          <text x="24" y="56" fill="var(--muted-foreground)" font-size="12">• parent: CompositionContext</text>
+          <text x="24" y="74" fill="var(--muted-foreground)" font-size="12">• applier: Applier&lt;*&gt;</text>
+          <text x="24" y="96" fill="var(--chart-1)" font-size="12">• slotTable = SlotTable()</text>
+          <text x="24" y="114" fill="var(--chart-2)" font-size="12">• abandonSet = HashSet()</text>
+          <text x="24" y="132" fill="var(--chart-3)" font-size="12">• changes = ChangeList()</text>
+          <text x="24" y="150" fill="var(--chart-3)" font-size="12">• lateChanges = ChangeList()</text>
+          <text x="24" y="176" fill="var(--foreground)" font-size="12">setContent() / composeContent()</text>
+          <text x="24" y="194" fill="var(--foreground)" font-size="12">recompose() / applyChanges()</text>
+          <text x="24" y="212" fill="var(--foreground)" font-size="12">abandonChanges() / dispose()</text>
+
+          <!-- ComposerImpl -->
+          <rect x="275" y="16" width="245" height="232" rx="8" fill="var(--content)" stroke="var(--chart-4)" stroke-width="1.5" />
+          <text x="287" y="38" fill="var(--foreground)" font-size="13" font-weight="700">ComposerImpl : Composer</text>
+          <text x="287" y="58" fill="var(--muted-foreground)" font-size="12">Receives shared refs via constructor</text>
+          <text x="287" y="80" fill="var(--chart-1)" font-size="12">• reader: SlotReader (on slotTable)</text>
+          <text x="287" y="98" fill="var(--warning)" font-size="12">• insertTable = SlotTable() (staging)</text>
+          <text x="287" y="116" fill="var(--warning)" font-size="12">• writer: SlotWriter / insertFixups</text>
+          <text x="287" y="138" fill="var(--foreground)" font-size="12">• groupStack / invalidateStack</text>
+          <text x="287" y="164" fill="var(--chart-5)" font-size="12">changed(key) -> write/compare slot</text>
+          <text x="287" y="182" fill="var(--chart-5)" font-size="12">updateValue(v): if (inserting) check</text>
+          <text x="297" y="200" fill="var(--muted-foreground)" font-size="12">is RememberObserver -> insertFixups</text>
+          <text x="297" y="218" fill="var(--muted-foreground)" font-size="12">else writer.update(v) only!</text>
+
+          <!-- SlotTable -->
+          <rect x="568" y="16" width="160" height="106" rx="8" fill="var(--content)" stroke="var(--chart-1)" stroke-width="1.5" />
+          <text x="580" y="38" fill="var(--foreground)" font-size="13" font-weight="700">SlotTable</text>
+          <text x="580" y="58" fill="var(--muted-foreground)" font-size="12">groups: IntArray</text>
+          <text x="580" y="76" fill="var(--muted-foreground)" font-size="12">slots: Array&lt;Any?&gt;</text>
+          <text x="580" y="96" fill="var(--chart-1)" font-size="12">openReader() / openWriter()</text>
+
+          <!-- ChangeList & RememberEventDispatcher -->
+          <rect x="568" y="138" width="338" height="110" rx="8" fill="var(--content)" stroke="var(--success)" stroke-width="1.5" />
+          <text x="580" y="160" fill="var(--foreground)" font-size="13" font-weight="700">ChangeList + RememberEventDispatcher</text>
+          <text x="580" y="180" fill="var(--muted-foreground)" font-size="12">executeAndFlushAllPendingChanges(applier, writer, mgr)</text>
+          <text x="580" y="200" fill="var(--error)" font-size="12">1. forgetting[] (LIFO) -> onForgotten()</text>
+          <text x="580" y="218" fill="var(--success)" font-size="12">2. remembering[] (FIFO) -> onRemembered()</text>
+          <text x="580" y="236" fill="var(--warning)" font-size="12">3. If aborted -> abandonSet -> onAbandoned()</text>
+
+          <!-- Applier -->
+          <rect x="752" y="16" width="154" height="106" rx="8" fill="var(--content)" stroke="var(--chart-2)" stroke-width="1.5" />
+          <text x="764" y="38" fill="var(--foreground)" font-size="13" font-weight="700">Applier&lt;Node&gt;</text>
+          <text x="764" y="58" fill="var(--muted-foreground)" font-size="12">down(node) / up()</text>
+          <text x="764" y="76" fill="var(--muted-foreground)" font-size="12">insertTopDown / remove</text>
+          <text x="764" y="96" fill="var(--muted-foreground)" font-size="12">Mutates live UI tree</text>
+
+          <!-- Arrows -->
+          <line x1="227" y1="88" x2="273" y2="88" stroke="var(--primary)" stroke-width="1.5" marker-end="url(#arrow)" style="color:var(--primary)" />
+          <line x1="520" y1="68" x2="566" y2="68" stroke="var(--chart-1)" stroke-width="1.5" marker-end="url(#arrow)" style="color:var(--chart-1)" />
+          <line x1="520" y1="190" x2="566" y2="190" stroke="var(--chart-3)" stroke-width="1.5" marker-end="url(#arrow)" style="color:var(--chart-3)" />
+          <line x1="728" y1="68" x2="750" y2="68" stroke="var(--chart-2)" stroke-width="1.5" marker-end="url(#arrow)" style="color:var(--chart-2)" />
+        </svg>
+      </div>
+    </section>
+
+    <!-- Stepper Bar & Live Narrative -->
+    <section class="bg-[var(--card)] border border-[var(--border)] rounded-lg p-3 space-y-2">
+      <div class="flex flex-wrap items-center justify-between gap-2 text-xs">
+        <div class="flex items-center gap-1.5">
+          <button id="btnFirst" class="px-2 py-1 rounded border border-[var(--border)] bg-[var(--content)] hover:border-[var(--primary)]" title="First step">|&lt;</button>
+          <button id="btnPrev" class="px-2.5 py-1 rounded border border-[var(--border)] bg-[var(--content)] hover:border-[var(--primary)] font-medium">&larr; Prev</button>
+          <button id="btnPlay" class="px-3 py-1 rounded bg-[var(--primary)] text-[var(--primary-foreground)] font-medium">Play</button>
+          <button id="btnNext" class="px-2.5 py-1 rounded border border-[var(--border)] bg-[var(--content)] hover:border-[var(--primary)] font-medium">Next &rarr;</button>
+          <button id="btnLast" class="px-2 py-1 rounded border border-[var(--border)] bg-[var(--content)] hover:border-[var(--primary)]" title="Last step">&gt;|</button>
+          <span id="stepCounter" class="ml-2 font-mono tabular-nums text-[var(--muted-foreground)]">Step 1 / 1</span>
+        </div>
+        <div class="flex items-center gap-2">
+          <span class="text-[var(--muted-foreground)]">Phase:</span>
+          <span id="phaseBadge" class="px-2 py-0.5 rounded font-mono font-semibold border border-[var(--border)] bg-[var(--content)]">INIT</span>
+          <label class="flex items-center gap-1 text-[var(--muted-foreground)]">
+            Speed
+            <select id="playSpeed" class="bg-[var(--content)] border border-[var(--border)] rounded px-1.5 py-0.5 text-xs">
+              <option value="1200">Slow</option>
+              <option value="700" selected>Normal</option>
+              <option value="320">Fast</option>
+            </select>
+          </label>
+        </div>
+      </div>
+
+      <!-- Scrubber -->
+      <input id="stepScrubber" type="range" min="0" max="0" value="0" class="w-full accent-[var(--primary)]" />
+
+      <!-- Narrative Banner -->
+      <div class="p-2.5 rounded bg-[var(--content)] border border-[var(--card-border)] flex flex-wrap items-start justify-between gap-2">
+        <div class="space-y-0.5 min-w-0 flex-1">
+          <div id="stepTitle" class="text-sm font-semibold">Step Title</div>
+          <div id="stepDesc" class="text-xs text-[var(--muted-foreground)] leading-relaxed">Step description</div>
+        </div>
+        <div id="stepKeyBadge" class="text-xs font-mono px-2 py-1 rounded border border-[var(--border)] bg-[var(--card)] shrink-0"></div>
+      </div>
+    </section>
+
+    <!-- Main 3-Column Debugger Workspace -->
+    <div class="grid grid-cols-1 lg:grid-cols-12 gap-3">
+
+      <!-- Column 1: Code + Stacks (4 cols on lg) -->
+      <div class="lg:col-span-4 space-y-3 min-w-0">
+
+        <!-- Source / Compiler-Lowered Code -->
+        <section class="bg-[var(--card)] border border-[var(--border)] rounded-lg overflow-hidden">
+          <div class="flex items-center justify-between px-3 py-2 border-b border-[var(--card-border)] text-xs">
+            <span class="font-semibold">Composable &amp; Compiler-Lowered Code</span>
+            <div class="flex rounded border border-[var(--border)] overflow-hidden">
+              <button id="tabLowered" class="px-2 py-0.5 pill-active">Lowered ($composer)</button>
+              <button id="tabSource" class="px-2 py-0.5 bg-[var(--content)]">@Composable</button>
+            </div>
+          </div>
+          <div id="codeView" class="py-2 overflow-x-auto max-h-[310px] overflow-y-auto bg-[var(--content)]"></div>
+        </section>
+
+        <!-- Runtime Stacks -->
+        <section class="bg-[var(--card)] border border-[var(--border)] rounded-lg p-3 space-y-3">
+          <div class="flex items-center justify-between border-b border-[var(--card-border)] pb-1.5">
+            <h2 class="text-xs font-semibold uppercase tracking-wider text-[var(--muted-foreground)]">What's Inside the Stacks</h2>
+            <span id="composerModeBadge" class="text-xs font-mono px-2 py-0.5 rounded border border-[var(--border)] bg-[var(--content)]">idle</span>
+          </div>
+
+          <!-- 1. Composer Group Stack -->
+          <div class="space-y-1">
+            <div class="flex items-center justify-between text-xs">
+              <span class="font-semibold">1. ComposerImpl Group Stack</span>
+              <span class="text-[var(--muted-foreground)] font-mono">startGroup / endGroup</span>
+            </div>
+            <div id="groupStackView" class="space-y-1 text-xs font-mono"></div>
+          </div>
+
+          <!-- 2. JVM / Composable Call Stack -->
+          <div class="space-y-1">
+            <div class="flex items-center justify-between text-xs">
+              <span class="font-semibold">2. Call Stack (Top = Active Frame)</span>
+              <span class="text-[var(--muted-foreground)] font-mono">JVM frames</span>
+            </div>
+            <div id="callStackView" class="space-y-1 text-xs font-mono"></div>
+          </div>
+
+          <!-- 3. SlotReader / SlotWriter Cursor & Applier Node Stack -->
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1">
+            <div class="p-2 rounded bg-[var(--content)] border border-[var(--card-border)] text-xs space-y-1">
+              <div class="font-semibold text-[var(--muted-foreground)]">3. Cursor (Reader / Writer)</div>
+              <div id="cursorView" class="font-mono space-y-0.5"></div>
+            </div>
+            <div class="p-2 rounded bg-[var(--content)] border border-[var(--card-border)] text-xs space-y-1">
+              <div class="font-semibold text-[var(--muted-foreground)]">4. Applier Node Stack</div>
+              <div id="applierStackView" class="font-mono space-y-0.5"></div>
+            </div>
+          </div>
+        </section>
+      </div>
+
+      <!-- Column 2: SlotTable + insertTable (4 cols on lg) -->
+      <div class="lg:col-span-4 space-y-3 min-w-0">
+
+        <!-- Main SlotTable -->
+        <section class="bg-[var(--card)] border border-[var(--border)] rounded-lg p-3 space-y-3">
+          <div class="flex items-center justify-between border-b border-[var(--card-border)] pb-1.5">
+            <div>
+              <h2 class="text-xs font-semibold uppercase tracking-wider text-[var(--muted-foreground)]">slotTable: SlotTable (Live Gap-Buffer Storage)</h2>
+            </div>
+            <span class="text-xs font-mono text-[var(--muted-foreground)]">groups[] + slots[]</span>
+          </div>
+
+          <!-- Groups Table -->
+          <div class="space-y-1">
+            <div class="text-xs font-semibold">groups: IntArray (Group Headers)</div>
+            <div id="slotGroupsView" class="space-y-1 text-xs font-mono"></div>
+          </div>
+
+          <!-- Slots Array -->
+          <div class="space-y-1">
+            <div class="flex items-center justify-between text-xs">
+              <span class="font-semibold">slots: Array&lt;Any?&gt; (Keys, Values &amp; Scopes)</span>
+              <span class="text-[var(--muted-foreground)] font-mono">sequential cursor</span>
+            </div>
+            <div id="slotCellsView" class="space-y-1 text-xs font-mono"></div>
+          </div>
+        </section>
+
+        <!-- insertTable Staging Area + insertFixups -->
+        <section class="bg-[var(--card)] border border-[var(--border)] rounded-lg p-3 space-y-2.5">
+          <div class="flex items-center justify-between border-b border-[var(--card-border)] pb-1.5">
+            <h2 class="text-xs font-semibold uppercase tracking-wider text-[var(--muted-foreground)]">insertTable + insertFixups (Aux Staging)</h2>
+            <span id="insertTableBadge" class="text-xs font-mono px-2 py-0.5 rounded bg-[var(--content)] border border-[var(--border)]">closed</span>
+          </div>
+
+          <!-- Live Routing Decision Callout -->
+          <div id="routingDecisionBox" class="p-2 rounded bg-[var(--content)] border border-[var(--card-border)] text-xs space-y-1">
+            <div class="flex items-center justify-between gap-2">
+              <span class="font-semibold text-[var(--primary)]">Why here vs. insertFixups vs. ChangeList?</span>
+              <span id="routingTargetBadge" class="font-mono px-1.5 py-0.5 rounded border border-[var(--border)] bg-[var(--card)]">idle</span>
+            </div>
+            <div id="routingWhyText" class="text-[var(--muted-foreground)] leading-relaxed"></div>
+          </div>
+
+          <div class="space-y-1">
+            <div class="flex items-center justify-between text-xs">
+              <span class="font-semibold">insertTable.slots (writer.update)</span>
+              <span class="text-[var(--muted-foreground)] font-mono">moved in bulk</span>
+            </div>
+            <div id="insertCellsView" class="space-y-1 text-xs font-mono"></div>
+          </div>
+
+          <div class="space-y-1 pt-1 border-t border-[var(--card-border)]">
+            <div class="flex items-center justify-between text-xs">
+              <span class="font-semibold text-[var(--warning)]">insertFixups: FixupList</span>
+              <span id="insertFixupBadge" class="text-[var(--muted-foreground)] font-mono">0 fixups</span>
+            </div>
+            <p class="text-xs text-[var(--muted-foreground)]">
+              Only side-effecting insert work (<code class="font-mono">RememberObserver</code> &amp; <code class="font-mono">Applier</code> nodes) enters <code class="font-mono">insertFixups</code>; plain keys/values stay in <code class="font-mono">insertTable</code> alone.
+            </p>
+            <div id="insertFixupsView" class="space-y-1 text-xs font-mono"></div>
+          </div>
+        </section>
+      </div>
+
+      <!-- Column 3: ChangeList, RememberEventDispatcher, UI Tree & Observer Log (4 cols on lg) -->
+      <div class="lg:col-span-4 space-y-3 min-w-0">
+
+        <!-- ChangeList -->
+        <section class="bg-[var(--card)] border border-[var(--border)] rounded-lg p-3 space-y-2">
+          <div class="flex items-center justify-between border-b border-[var(--card-border)] pb-1.5">
+            <h2 class="text-xs font-semibold uppercase tracking-wider text-[var(--muted-foreground)]">changes: ChangeList (Deferred Ops)</h2>
+            <span id="changeCountBadge" class="text-xs font-mono px-2 py-0.5 rounded bg-[var(--content)] border border-[var(--border)]">0 pending</span>
+          </div>
+          <div id="changeListView" class="space-y-1 text-xs font-mono"></div>
+        </section>
+
+        <!-- RememberEventDispatcher -->
+        <section class="bg-[var(--card)] border border-[var(--border)] rounded-lg p-3 space-y-2">
+          <div class="flex items-center justify-between border-b border-[var(--card-border)] pb-1.5">
+            <h2 class="text-xs font-semibold uppercase tracking-wider text-[var(--muted-foreground)]">RememberEventDispatcher &amp; abandonSet</h2>
+          </div>
+          <div class="grid grid-cols-1 sm:grid-cols-3 gap-2 text-xs font-mono">
+            <div class="p-2 rounded bg-[var(--content)] border border-[var(--card-border)] space-y-1">
+              <div class="font-semibold text-[var(--warning)]">abandonSet</div>
+              <div id="abandonSetView" class="space-y-0.5"></div>
+            </div>
+            <div class="p-2 rounded bg-[var(--content)] border border-[var(--card-border)] space-y-1">
+              <div class="font-semibold text-[var(--error)]">forgetting (LIFO)</div>
+              <div id="forgettingView" class="space-y-0.5"></div>
+            </div>
+            <div class="p-2 rounded bg-[var(--content)] border border-[var(--card-border)] space-y-1">
+              <div class="font-semibold text-[var(--success)]">remembering (FIFO)</div>
+              <div id="rememberingView" class="space-y-0.5"></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- RememberObserver Callback Log -->
+        <section class="bg-[var(--card)] border border-[var(--border)] rounded-lg p-3 space-y-2">
+          <div class="flex items-center justify-between border-b border-[var(--card-border)] pb-1.5">
+            <h2 class="text-xs font-semibold uppercase tracking-wider text-[var(--muted-foreground)]">RememberObserver Callback Log</h2>
+            <span class="text-xs text-[var(--muted-foreground)] font-mono">onRemembered / onForgotten / onAbandoned</span>
+          </div>
+          <div id="observerLogView" class="space-y-1 text-xs font-mono max-h-[160px] overflow-y-auto"></div>
+        </section>
+
+        <!-- Rendered Applier UI Tree -->
+        <section class="bg-[var(--card)] border border-[var(--border)] rounded-lg p-3 space-y-2">
+          <div class="flex items-center justify-between border-b border-[var(--card-border)] pb-1.5">
+            <h2 class="text-xs font-semibold uppercase tracking-wider text-[var(--muted-foreground)]">Committed UI Tree (via Applier)</h2>
+          </div>
+          <div id="uiTreeView" class="text-xs font-mono space-y-1"></div>
+        </section>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    // =========================================================================
+    // CODE SNIPPETS FOR SYNCHRONIZED LINE HIGHLIGHTING
+    // =========================================================================
+    const SOURCE_LINES = [
+      "@Composable",
+      "fun UserSessionCard(userId: String, filter: String, showBadge: Boolean) {",
+      "  // 1. Single-key remember -> RememberObserver",
+      "  val session = remember(userId) { SessionObserver(userId) }",
+      "  // 2. Multi-key (different keys) remember",
+      "  val query = remember(userId, filter) { \"Query[$userId :: $filter]\" }",
+      "  // 3. Keyless remember state",
+      "  var clicks by remember { mutableIntStateOf(0) }",
+      "  Column {",
+      "    Text(\"$query (clicks=$clicks, active=${session.isActive})\")",
+      "    if (showBadge) { Badge(\"VIP\") }",
+      "  }",
+      "}",
+      "// CompositionImpl lifecycle:",
+      "// applyChanges() -> ChangeList.executeAndFlushAllPendingChanges()",
+      "//   -> RememberEventDispatcher.dispatchRememberObservers()",
+      "// abandonChanges() -> RememberEventDispatcher.dispatchAbandons()",
+      "// dispose() -> forgetting all observers -> onForgotten()"
+    ];
+
+    const LOWERED_LINES = [
+      "// CompositionImpl creates slotTable, abandonSet, changes, ComposerImpl",
+      "fun UserSessionCard_Lowered(userId, filter, showBadge, $composer, $changed) {",
+      "  $composer.startRestartGroup(0x1A2B3C) // push RestartGroup to stack",
+      "  val invUser = $composer.changed(userId) // single-key check",
+      "  val s0 = $composer.rememberedValue()",
+      "  val session = if (invUser || s0 === Empty) {",
+      "    SessionObserver(userId).also { $composer.updateRememberedValue(it) }",
+      "  } else s0",
+      "  var invQuery = $composer.changed(userId) // multi-key check #1",
+      "  invQuery = $composer.changed(filter) or invQuery // bitwise OR (no short-circuit!)",
+      "  val s1 = $composer.rememberedValue()",
+      "  val query = if (invQuery || s1 === Empty) {",
+      "    \"Query[$userId :: $filter]\".also { $composer.updateRememberedValue(it) }",
+      "  } else s1",
+      "  val s2 = $composer.rememberedValue() // keyless remember",
+      "  val clicks = if (s2 === Empty) mutableIntStateOf(0).also { $composer.updateRememberedValue(it) } else s2",
+      "  Column { Text(...); if (showBadge) { startReplaceGroup; Badge(\"VIP\"); endReplaceGroup } }",
+      "  $composer.endRestartGroup()?.updateScope { ... } // pop stack & store scope",
+      "}",
+      "composition.applyChanges() // flush insertTable -> slotTable + RememberEventDispatcher",
+      "composition.abandonChanges() // dispatchAbandons() -> onAbandoned()",
+      "composition.dispose() // remove root group -> forgetting LIFO -> onForgotten()"
+    ];
+
+    // =========================================================================
+    // RUNTIME SIMULATOR ENGINE
+    // =========================================================================
+    function clone(obj) {
+      return JSON.parse(JSON.stringify(obj));
+    }
+
+    class MiniComposeSimulator {
+      constructor() {
+        this.reset();
+      }
+
+      reset() {
+        this.state = {
+          composed: false,
+          disposed: false,
+          userId: "alice",
+          filter: "active",
+          showBadge: true,
+          clicks: 0,
+          observerCounter: 0
+        };
+        this.slotGroups = [];
+        this.slotCells = [];
+        this.insertCells = [];
+        this.insertFixups = [];
+        this.routingDecision = { target: "idle", why: "Waiting for composition." };
+        this.insertOpen = false;
+        this.readerOpen = false;
+        this.readerCursor = { group: "-", slot: "-", end: "-", parent: "-" };
+        this.groupStack = [];
+        this.callStack = [];
+        this.applierStack = [];
+        this.changes = [];
+        this.abandonSet = [];
+        this.forgetting = [];
+        this.remembering = [];
+        this.observerLog = [];
+        this.uiTree = [];
+        this.composerMode = "idle";
+        this.steps = [];
+      }
+
+      recordStep({ phase, title, desc, keyBadge = "", srcLine = -1, lowLine = -1, slotFlash = {}, insertFlash = {}, routing = null }) {
+        if (routing) this.routingDecision = routing;
+        this.steps.push({
+          phase,
+          title,
+          desc,
+          keyBadge,
+          srcLine,
+          lowLine,
+          composerMode: this.composerMode,
+          groupStack: clone(this.groupStack),
+          callStack: clone(this.callStack),
+          readerCursor: clone(this.readerCursor),
+          readerOpen: this.readerOpen,
+          insertOpen: this.insertOpen,
+          applierStack: clone(this.applierStack),
+          slotGroups: clone(this.slotGroups),
+          slotCells: clone(this.slotCells).map((c, idx) => ({ ...c, flash: slotFlash[idx] || "" })),
+          insertCells: clone(this.insertCells).map((c, idx) => ({ ...c, flash: insertFlash[idx] || "" })),
+          insertFixups: clone(this.insertFixups),
+          routingDecision: clone(this.routingDecision),
+          changes: clone(this.changes),
+          abandonSet: clone(this.abandonSet),
+          forgetting: clone(this.forgetting),
+          remembering: clone(this.remembering),
+          observerLog: clone(this.observerLog),
+          uiTree: clone(this.uiTree)
+        });
+      }
+
+      // Build initial composition (setContent)
+      runInitial({ userId = "alice", filter = "active", showBadge = true, clicks = 0, abortBeforeApply = false } = {}) {
+        this.reset();
+        this.state.userId = userId;
+        this.state.filter = filter;
+        this.state.showBadge = showBadge;
+        this.state.clicks = clicks;
+
+        // Step 0: CompositionImpl creation
+        this.callStack = ["CompositionImpl.<init>()", "ComposerImpl.<init>()"];
+        this.recordStep({
+          phase: "CONSTRUCT",
+          title: "1. CompositionImpl & ComposerImpl constructed",
+          desc: "CompositionImpl instantiates abandonSet (HashSet), slotTable (SlotTable), changes (ChangeList), lateChanges (ChangeList), and passes them into ComposerImpl, which creates a staging insertTable, insertFixups (FixupList), and idle SlotReader/SlotWriter.",
+          keyBadge: "new CompositionImpl()",
+          lowLine: 0,
+          routing: {
+            target: "Init",
+            why: "ComposerImpl allocates auxiliary insertTable + insertFixups alongside main slotTable & ChangeList."
+          }
+        });
+
+        // Step 1: setContent -> composeContent
+        this.callStack = [
+          "CompositionImpl.setContent()",
+          "CompositionImpl.composeContent()",
+          "ComposerImpl.composeContent()"
+        ];
+        this.composerMode = "INSERTING";
+        this.insertOpen = true;
+        this.readerOpen = true;
+        this.readerCursor = { group: 0, slot: 0, end: 0, parent: -1 };
+        this.recordStep({
+          phase: "COMPOSE",
+          title: "2. Enter composeContent() in INSERTING mode",
+          desc: "slotTable is empty, so ComposerImpl opens SlotWriter on insertTable (staging buffer) and enters inserting=true. Nothing mutates slotTable or Applier UI tree directly yet.",
+          keyBadge: "inserting = true",
+          srcLine: 0,
+          lowLine: 1,
+          routing: {
+            target: "inserting = true",
+            why: "While inserting=true, passive data goes straight to insertTable via writer; only side-effecting ops (RememberObserver, Applier nodes) go to insertFixups."
+          }
+        });
+
+        // Step 2: startRestartGroup
+        this.callStack.push("UserSessionCard_Lowered()");
+        this.groupStack.push({ key: "0x1A2B3C", kind: "RestartGroup", mode: "INSERT", startSlot: 0 });
+        this.insertCells.push({ label: "scope", value: "RecomposeScopeImpl(0x1A2B3C)", kind: "scope", fixup: false });
+        this.recordStep({
+          phase: "COMPOSE",
+          title: "3. startRestartGroup(0x1A2B3C) pushed onto Composer groupStack",
+          desc: "Compiler-injected startRestartGroup pushes a RestartGroup frame onto ComposerImpl's groupStack and reserves slot[0] in insertTable for this function's RecomposeScopeImpl.",
+          keyBadge: "groupStack.push(0x1A2B3C)",
+          srcLine: 1,
+          lowLine: 2,
+          insertFlash: { 0: "write" },
+          routing: {
+            target: "insertTable ONLY",
+            why: "RecomposeScopeImpl is passive slot metadata (not RememberObserver, not a UI node), so writer writes it into insertTable[0] with NO insertFixups or ChangeList entry."
+          }
+        });
+
+        // Step 3: Single-key remember(userId) -> changed(userId)
+        this.callStack.push("remember(userId)");
+        this.insertCells.push({ label: "key1 (userId)", value: `"${userId}"`, kind: "key", fixup: false });
+        this.recordStep({
+          phase: "COMPOSE",
+          title: `4. Single-key remember(userId): changed("${userId}")`,
+          desc: `Composer.changed("${userId}") checks inserting==true, writes key1="${userId}" directly into insertTable slot[1], and returns true so the remember lambda executes.`,
+          keyBadge: "changed(userId) -> true",
+          srcLine: 3,
+          lowLine: 3,
+          insertFlash: { 1: "write" },
+          routing: {
+            target: "insertTable ONLY",
+            why: `Check in updateValue("${userId}"): ("${userId}" is RememberObserver) == false! Key strings have no lifecycle callbacks, so nothing is added to insertFixups or ChangeList.`
+          }
+        });
+
+        // Step 4: rememberedValue() -> Empty, create SessionObserver, updateRememberedValue()
+        this.state.observerCounter += 1;
+        const obsName = `SessionObserver("${userId}")#${this.state.observerCounter}`;
+        this.insertCells.push({ label: "val (session)", value: obsName, kind: "observer", fixup: true });
+        this.abandonSet.push(obsName);
+        this.insertFixups.push(`remembering(${obsName})`);
+        this.recordStep({
+          phase: "COMPOSE",
+          title: `5. updateRememberedValue(${obsName}) -> insertTable + insertFixups!`,
+          desc: `${obsName} is stored in insertTable slot[2], AND updateValue() checks (value is RememberObserver) == true! So it adds ${obsName} to abandonSet and appends remembering(${obsName}) to insertFixups (onRemembered() is NOT called yet).`,
+          keyBadge: "is RememberObserver -> insertFixups",
+          srcLine: 3,
+          lowLine: 6,
+          insertFlash: { 2: "write" },
+          routing: {
+            target: "insertTable + insertFixups",
+            why: `Check passed: (${obsName} is RememberObserver) == true! Passive slot data cannot invoke onRemembered(), so a fixup is queued in insertFixups (which ChangeList runs after insertTable merges).`
+          }
+        });
+        this.callStack.pop(); // pop remember(userId)
+
+        // Step 5: Multi-key remember(userId, filter)
+        this.callStack.push("remember(userId, filter)");
+        this.insertCells.push({ label: "key1 (userId)", value: `"${userId}"`, kind: "key", fixup: false });
+        this.insertCells.push({ label: "key2 (filter)", value: `"${filter}"`, kind: "key", fixup: false });
+        const queryVal = `"Query[${userId} :: ${filter}]"`;
+        this.insertCells.push({ label: "val (query)", value: queryVal, kind: "value", fixup: false });
+        this.recordStep({
+          phase: "COMPOSE",
+          title: `6. Multi-key remember(userId, filter) -> insertTable ONLY (no fixups)`,
+          desc: `Both changed("${userId}") and changed("${filter}") run using bitwise 'or' (non-short-circuiting) to write keys [3] & [4] and ${queryVal} in slot[5]. All three are plain Strings.`,
+          keyBadge: "changed(k2) or changed(k1)",
+          srcLine: 5,
+          lowLine: 9,
+          insertFlash: { 3: "write", 4: "write", 5: "write" },
+          routing: {
+            target: "insertTable ONLY",
+            why: "Neither the 2 keys nor the computed String implements RememberObserver. Writing them straight to insertTable skips 3 unnecessary ChangeList/fixup ops!"
+          }
+        });
+        this.callStack.pop();
+
+        // Step 6: Keyless remember { mutableIntStateOf(0) }
+        this.callStack.push("remember { mutableIntStateOf }");
+        this.insertCells.push({ label: "val (clicks)", value: `MutableIntState(${clicks})`, kind: "state", fixup: false });
+        this.recordStep({
+          phase: "COMPOSE",
+          title: "7. Keyless remember { mutableIntStateOf(0) } -> insertTable ONLY",
+          desc: "No key slots are written—only MutableIntState is written to insertTable slot[6]. Because MutableIntState is NOT a RememberObserver, no insertFixup is recorded.",
+          keyBadge: "1 slot (no fixup)",
+          srcLine: 7,
+          lowLine: 15,
+          insertFlash: { 6: "write" },
+          routing: {
+            target: "insertTable ONLY",
+            why: "(MutableIntState is RememberObserver) == false. State objects just sit in SlotTable slots—no lifecycle callback needed."
+          }
+        });
+        this.callStack.pop();
+
+        // Step 7: Column + Text + conditional ReplaceGroup
+        this.callStack.push("Column()");
+        this.groupStack.push({ key: "0xCOL", kind: "NodeGroup(Column)", mode: "INSERT", startSlot: 7 });
+        this.applierStack.push("Root");
+        this.applierStack.push("ColumnNode");
+        this.insertFixups.push("createNode + insertNode(ColumnNode)");
+        this.insertFixups.push(`createNode + insertNode(Text("Query[${userId} :: ${filter}] (clicks=${clicks})"))`);
+        if (showBadge) {
+          this.groupStack.push({ key: "0xIF_BADGE", kind: "ReplaceGroup(if showBadge)", mode: "INSERT", startSlot: 7 });
+          this.insertCells.push({ label: "badge.text", value: `"VIP"`, kind: "value", fixup: false });
+          this.insertFixups.push('createNode + insertNode(Badge("VIP"))');
+        }
+        this.recordStep({
+          phase: "COMPOSE",
+          title: showBadge ? "8. Emit Column, Text & Badge -> queued in insertFixups" : "8. Emit Column & Text -> queued in insertFixups",
+          desc: "UI nodes cannot be attached to the live Applier tree while we are still staging inside insertTable. So ComposeNode records createNode + insertNode ops inside insertFixups (while Badge's string \"VIP\" sits in insertTable[7]).",
+          keyBadge: "Applier nodes -> insertFixups",
+          srcLine: showBadge ? 10 : 9,
+          lowLine: 16,
+          insertFlash: showBadge ? { 7: "write" } : {},
+          routing: {
+            target: "insertFixups (Applier ops)",
+            why: "UI nodes must be created and attached via Applier AFTER insertTable merges into slotTable. Hence createNode/insertNode go into insertFixups, not insertTable.slots."
+          }
+        });
+
+        // Step 8: Pop groups (endReplaceGroup, endNode, endRestartGroup)
+        if (showBadge) this.groupStack.pop();
+        this.groupStack.pop(); // Column
+        this.callStack.pop(); // Column
+        this.applierStack = [];
+        this.groupStack.pop(); // UserSessionCard
+        this.callStack.pop(); // UserSessionCard
+        this.changes.push(`InsertSlotsWithFixups(insertTable[0..${this.insertCells.length - 1}], fixups=${this.insertFixups.length})`);
+        this.insertOpen = false;
+        this.readerOpen = false;
+        this.composerMode = "pendingApply";
+        this.recordStep({
+          phase: "COMPOSE",
+          title: "9. endRestartGroup() -> ONE InsertSlotsWithFixups queued in ChangeList",
+          desc: `ComposerImpl closes insertTable's SlotWriter and emits ONE ChangeList entry: InsertSlotsWithFixups(insertTable, fixups=${this.insertFixups.length}). That single ChangeList op carries both the bulk slot data and the fixup list!`,
+          keyBadge: "1 ChangeList wrapper op",
+          srcLine: 12,
+          lowLine: 17,
+          routing: {
+            target: "ChangeList (1 bulk op)",
+            why: "Instead of polluting ChangeList with 8+ per-slot writes, ChangeList receives one InsertSlotsWithFixups bundling insertTable + insertFixups."
+          }
+        });
+
+        if (abortBeforeApply) {
+          return this._recordAbandon();
+        }
+
+        // Step 9: applyChanges() -> executeAndFlushAllPendingChanges
+        this.callStack = [
+          "CompositionImpl.applyChanges()",
+          "ChangeList.executeAndFlushAllPendingChanges()"
+        ];
+        this.composerMode = "APPLYING";
+        this.slotGroups = [
+          { idx: 0, key: "0x1A2B3C", kind: "RestartGroup(UserSessionCard)", slots: "0..6", nodes: 1 },
+          { idx: 1, key: "0xCOL", kind: "NodeGroup(Column)", slots: "none", nodes: showBadge ? 2 : 1 },
+          ...(showBadge ? [{ idx: 2, key: "0xIF_BADGE", kind: "ReplaceGroup(if showBadge)", slots: "7..7", nodes: 1 }] : [])
+        ];
+        this.slotCells = clone(this.insertCells);
+        this.insertCells = [];
+        this.insertFixups = [];
+        this.uiTree = [
+          `Column`,
+          `  ├─ Text("Query[${userId} :: ${filter}] (clicks=${clicks}, active=true)")`,
+          ...(showBadge ? [`  └─ Badge("VIP")`] : [])
+        ];
+        // RememberEventDispatcher processes remembering
+        this.remembering = [obsName];
+        this.abandonSet = [];
+        this.changes = [];
+        const flashAll = {};
+        this.slotCells.forEach((_, i) => { flashAll[i] = "write"; });
+        this.recordStep({
+          phase: "APPLY",
+          title: "10. applyChanges(): Move insertTable -> slotTable, then run insertFixups",
+          desc: `InsertSlotsWithFixups first splices all insertTable groups/slots into main slotTable, then executes insertFixups: Applier creates & inserts Column/Text${showBadge ? "/Badge" : ""}, and RememberEventDispatcher moves ${obsName} from abandonSet -> remembering[].`,
+          keyBadge: "slotTable + fixups executed",
+          srcLine: 14,
+          lowLine: 19,
+          slotFlash: flashAll,
+          routing: {
+            target: "Flushed to slotTable + Applier",
+            why: "Order matters: (1) splice insertTable -> slotTable so group anchors exist, (2) run insertFixups for nodes & RememberObserver registration."
+          }
+        });
+
+        // Step 10: dispatchRememberObservers() -> onRemembered()
+        this.callStack.push("RememberEventDispatcher.dispatchRememberObservers()");
+        this.observerLog.push(`[Step apply] ${obsName}.onRemembered() -> Session active!`);
+        this.remembering = [];
+        this.state.composed = true;
+        this.state.activeObserver = obsName;
+        this.composerMode = "idle";
+        this.callStack = [];
+        this.recordStep({
+          phase: "DISPATCH",
+          title: `11. dispatchRememberObservers() invokes ${obsName}.onRemembered()`,
+          desc: `RememberEventDispatcher finishes flushing forgetting[] (none) then remembering[] (FIFO), firing ${obsName}.onRemembered() AFTER the SlotTable and UI tree are completely consistent!`,
+          keyBadge: "onRemembered() fired",
+          srcLine: 15,
+          lowLine: 19,
+          routing: {
+            target: "RememberEventDispatcher",
+            why: "onRemembered() runs last—after all slotTable moves and Applier node insertions are 100% committed."
+          }
+        });
+      }
+
+      // Recompose existing SlotTable with potentially new inputs
+      runRecompose({ userId, filter, showBadge, clicks }) {
+        if (!this.state.composed || this.state.disposed) {
+          this.runInitial({ userId, filter, showBadge, clicks });
+          return;
+        }
+        this.steps = [];
+        const prevUserId = this.state.userId;
+        const prevFilter = this.state.filter;
+        const prevShowBadge = this.state.showBadge;
+        const prevClicks = this.state.clicks;
+        const prevObserver = this.state.activeObserver;
+
+        this.state.userId = userId;
+        this.state.filter = filter;
+        this.state.showBadge = showBadge;
+        this.state.clicks = clicks;
+
+        // Step 0: Invalidation + recompose()
+        this.composerMode = "READING";
+        this.readerOpen = true;
+        this.readerCursor = { group: 0, slot: 0, end: this.slotCells.length - 1, parent: -1 };
+        this.callStack = [
+          "Recomposer / CompositionImpl.recompose()",
+          "ComposerImpl.recompose()",
+          "UserSessionCard_Lowered()"
+        ];
+        this.groupStack = [{ key: "0x1A2B3C", kind: "RestartGroup", mode: "READ", startSlot: 0 }];
+        this.recordStep({
+          phase: "RECOMPOSE",
+          title: "1. recompose() opens SlotReader on slotTable (inserting = false)",
+          desc: `Invalidated RecomposeScopeImpl(0x1A2B3C) enters UserSessionCard_Lowered. ComposerImpl opens SlotReader at group=0, slot=0 (inserting=false, so insertTable/insertFixups stay closed unless a new branch opens).`,
+          keyBadge: "inserting = false",
+          srcLine: 1,
+          lowLine: 2,
+          slotFlash: { 0: "read" },
+          routing: {
+            target: "inserting = false (Reader mode)",
+            why: "insertTable & insertFixups are NOT used when updating existing groups—all mutations during recomposition go directly into ChangeList."
+          }
+        });
+
+        // Advance past slot[0] (RecomposeScope)
+        this.readerCursor.slot = 1;
+
+        // Step 1: Single-key remember(userId) -> changed(userId)
+        this.callStack.push("remember(userId)");
+        const userChanged = userId !== prevUserId;
+        let newObserver = prevObserver;
+
+        if (!userChanged) {
+          this.readerCursor.slot = 2;
+          this.recordStep({
+            phase: "RECOMPOSE",
+            title: `2. Single-key remember(userId): changed("${userId}") -> false (CACHE HIT)`,
+            desc: `SlotReader.next() reads slot[1] ("${prevUserId}") == "${userId}". changed() returns false! Next, rememberedValue() reads slot[2] (${prevObserver}) without invoking the lambda or recreating SessionObserver.`,
+            keyBadge: "HIT -> reuse observer",
+            srcLine: 3,
+            lowLine: 3,
+            slotFlash: { 1: "hit", 2: "hit" }
+          });
+          this.readerCursor.slot = 3;
+        } else {
+          this.slotCells[1].value = `"${userId}"`;
+          this.recordStep({
+            phase: "RECOMPOSE",
+            title: `2a. Single-key remember(userId): changed("${userId}") -> true (KEY CHANGED!)`,
+            desc: `SlotReader reads slot[1] ("${prevUserId}") != "${userId}". Key changed! Slot[1] updates to "${userId}" and changed() returns true so remembered lambda will re-run.`,
+            keyBadge: `MISS: "${prevUserId}" -> "${userId}"`,
+            srcLine: 3,
+            lowLine: 3,
+            slotFlash: { 1: "write" }
+          });
+
+          this.state.observerCounter += 1;
+          newObserver = `SessionObserver("${userId}")#${this.state.observerCounter}`;
+          this.slotCells[2].value = newObserver;
+          this.abandonSet.push(newObserver);
+          this.changes.push(`UpdateValue(slot[2] -> ${newObserver})`);
+          this.changes.push(`Forgetting(${prevObserver})`);
+          this.changes.push(`Remembering(${newObserver})`);
+          this.readerCursor.slot = 3;
+          this.recordStep({
+            phase: "RECOMPOSE",
+            title: `2b. updateRememberedValue(${newObserver}) -> ChangeList (NOT insertFixups!)`,
+            desc: `Because inserting==false, updateValue() does NOT use insertTable/insertFixups. It queues UpdateValue(slot[2]), Forgetting(old), and Remembering(new) directly into ChangeList, and puts ${newObserver} into abandonSet.`,
+            keyBadge: "Forget(old) + Remember(new)",
+            srcLine: 3,
+            lowLine: 6,
+            slotFlash: { 2: "write" },
+            routing: {
+              target: "ChangeList directly (no insertFixups)",
+              why: "In recomposition (inserting==false), we are patching live slotTable—even slot writes & RememberObserver changes go straight into ChangeList instead of insertFixups."
+            }
+          });
+        }
+        this.callStack.pop();
+
+        // Step 2: Multi-key remember(userId, filter)
+        this.callStack.push("remember(userId, filter)");
+        const filterChanged = filter !== prevFilter;
+        const multiInvalid = userChanged || filterChanged;
+        if (userChanged) this.slotCells[3].value = `"${userId}"`;
+        if (filterChanged) this.slotCells[4].value = `"${filter}"`;
+
+        if (!multiInvalid) {
+          this.readerCursor.slot = 6;
+          this.recordStep({
+            phase: "RECOMPOSE",
+            title: `3. Multi-key remember(userId, filter): BOTH keys matched (CACHE HIT)`,
+            desc: `SlotReader checks slot[3] ("${userId}") -> false, then slot[4] ("${filter}") -> false. (false or false == false), so rememberedValue() returns cached ${this.slotCells[5].value} from slot[5].`,
+            keyBadge: "HIT -> both keys same",
+            srcLine: 5,
+            lowLine: 9,
+            slotFlash: { 3: "hit", 4: "hit", 5: "hit" }
+          });
+        } else {
+          const newQuery = `"Query[${userId} :: ${filter}]"`;
+          this.slotCells[5].value = newQuery;
+          this.changes.push(`UpdateValue(slot[5] -> ${newQuery})`);
+          this.readerCursor.slot = 6;
+          this.recordStep({
+            phase: "RECOMPOSE",
+            title: `3. Multi-key remember(userId, filter): recomputed! (non-short-circuit OR)`,
+            desc: `changed("${userId}")=${userChanged}, changed("${filter}")=${filterChanged}. Because Compose uses bitwise 'or' instead of '||', SlotReader ALWAYS reads & updates BOTH slot[3] and slot[4]. Since inserting==false, slot[5] update goes into ChangeList (no RememberObserver -> no Remembering op).`,
+            keyBadge: `MISS: k1=${userChanged}, k2=${filterChanged}`,
+            srcLine: 5,
+            lowLine: 12,
+            slotFlash: { 3: userChanged ? "write" : "hit", 4: filterChanged ? "write" : "hit", 5: "write" },
+            routing: {
+              target: "ChangeList (UpdateValue only)",
+              why: "inserting==false so slot updates go into ChangeList; value is a String (not RememberObserver), so no Remembering/Forgetting op is queued."
+            }
+          });
+        }
+        this.callStack.pop();
+
+        // Step 3: Keyless remember
+        this.callStack.push("remember { mutableIntStateOf }");
+        this.slotCells[6].value = `MutableIntState(${clicks})`;
+        this.readerCursor.slot = 7;
+        this.recordStep({
+          phase: "RECOMPOSE",
+          title: `4. Keyless remember: slot[6] always CACHE HIT (${clicks})`,
+          desc: `Keyless remember calls rememberedValue() on slot[6] and always reuses the same MutableIntState instance (current value=${clicks}), never recreating it on key changes.`,
+          keyBadge: "HIT -> state preserved",
+          srcLine: 7,
+          lowLine: 14,
+          slotFlash: { 6: "hit" }
+        });
+        this.callStack.pop();
+
+        // Step 4: Column / Text / Conditional Badge branch
+        this.callStack.push("Column()");
+        this.groupStack.push({ key: "0xCOL", kind: "NodeGroup(Column)", mode: "READ", startSlot: 7 });
+        this.applierStack = ["Root", "ColumnNode"];
+        const textChanged = userChanged || filterChanged || clicks !== prevClicks;
+        if (textChanged) {
+          this.changes.push(`UpdateNode(Text -> "Query[${userId} :: ${filter}] (clicks=${clicks})")`);
+        }
+
+        if (showBadge === prevShowBadge) {
+          this.recordStep({
+            phase: "RECOMPOSE",
+            title: showBadge ? "5. Column & Text checked; Badge group skipped/unchanged" : "5. Column & Text checked (Badge absent)",
+            desc: textChanged
+              ? "Text parameter changed, so ChangeList records an UpdateNode op. The conditional Badge ReplaceGroup is unchanged so Composer skips to group end."
+              : "No node inputs changed; Composer calls skipToGroupEnd() over the child groups.",
+            keyBadge: textChanged ? "UpdateNode(Text)" : "skipToGroupEnd()",
+            srcLine: 9,
+            lowLine: 16,
+            slotFlash: showBadge ? { 7: "hit" } : {}
+          });
+        } else if (prevShowBadge && !showBadge) {
+          // Removing Badge group
+          this.changes.push("RemoveGroup(0xIF_BADGE) + Applier.remove(Badge)");
+          this.recordStep({
+            phase: "RECOMPOSE",
+            title: "5. showBadge became false -> SlotReader/ChangeList queues RemoveGroup!",
+            desc: "Condition flipped true -> false. Composer schedules SlotWriter.removeGroup() on 0xIF_BADGE (slots[7]) and Applier.remove(Badge) in ChangeList. (Any RememberObservers inside a removed group would also queue Forgetting!)",
+            keyBadge: "removeGroup(0xIF_BADGE)",
+            srcLine: 10,
+            lowLine: 16,
+            slotFlash: { 7: "remove" }
+          });
+        } else {
+          // Inserting Badge group via insertTable + insertFixups
+          this.insertOpen = true;
+          this.insertCells = [{ label: "badge.text", value: `"VIP"`, kind: "value", fixup: false }];
+          this.insertFixups = ['createNode + insertNode(Badge("VIP"))'];
+          this.changes.push("InsertSlotsWithFixups(insertTable -> 0xIF_BADGE, fixups=1)");
+          this.recordStep({
+            phase: "RECOMPOSE",
+            title: "5. showBadge became true -> Composer enters insertTable + insertFixups!",
+            desc: "Condition flipped false -> true, so Composer temporarily switches to inserting=true! Badge's \"VIP\" slot goes into insertTable[0], while createNode/insertNode(Badge) goes into insertFixups, bundled into InsertSlotsWithFixups in ChangeList.",
+            keyBadge: "insertTable + insertFixups",
+            srcLine: 10,
+            lowLine: 16,
+            insertFlash: { 0: "write" },
+            routing: {
+              target: "insertTable + insertFixups",
+              why: "New branch switches back to inserting=true: slot data goes to insertTable, Applier node creation goes to insertFixups!"
+            }
+          });
+        }
+
+        // Pop groups
+        this.groupStack = [];
+        this.applierStack = [];
+        this.callStack = ["CompositionImpl.recompose()"];
+        this.readerOpen = false;
+        this.insertOpen = false;
+        this.composerMode = "pendingApply";
+        this.recordStep({
+          phase: "RECOMPOSE",
+          title: "6. endRestartGroup() completes recomposition pass",
+          desc: "All groups popped, SlotReader closed. Any slot updates, node mutations, and RememberObserver lifecycle events sit queued in ChangeList until applyChanges().",
+          keyBadge: `${this.changes.length} pending changes`,
+          srcLine: 12,
+          lowLine: 17
+        });
+
+        // ApplyChanges
+        this.callStack = [
+          "CompositionImpl.applyChanges()",
+          "ChangeList.executeAndFlushAllPendingChanges()"
+        ];
+        this.composerMode = "APPLYING";
+        if (prevShowBadge && !showBadge) {
+          this.slotGroups = this.slotGroups.filter(g => g.key !== "0xIF_BADGE");
+          this.slotCells = this.slotCells.slice(0, 7);
+        } else if (!prevShowBadge && showBadge) {
+          this.slotGroups.push({ idx: 2, key: "0xIF_BADGE", kind: "ReplaceGroup(if showBadge)", slots: "7..7", nodes: 1 });
+          this.slotCells.push({ label: "badge.text", value: `"VIP"`, kind: "value", fixup: false });
+          this.insertCells = [];
+          this.insertFixups = [];
+        }
+
+        this.uiTree = [
+          `Column`,
+          `  ├─ Text("Query[${userId} :: ${filter}] (clicks=${clicks}, active=true)")`,
+          ...(showBadge ? [`  └─ Badge("VIP")`] : [])
+        ];
+
+        if (userChanged) {
+          this.forgetting = [prevObserver];
+          this.remembering = [newObserver];
+          this.abandonSet = [];
+        }
+        this.changes = [];
+
+        this.recordStep({
+          phase: "APPLY",
+          title: "7. applyChanges(): Flush SlotTable changes & stage RememberEventDispatcher",
+          desc: userChanged
+            ? `ChangeList updates SlotTable & Applier tree, moves ${prevObserver} -> forgetting[] (LIFO) and ${newObserver} (from abandonSet) -> remembering[] (FIFO).`
+            : "ChangeList updates Applier UI tree / SlotTable. No RememberObserver changed.",
+          keyBadge: "applyChanges() flushed",
+          srcLine: 14,
+          lowLine: 19
+        });
+
+        if (userChanged) {
+          this.callStack.push("RememberEventDispatcher.dispatchRememberObservers()");
+          this.observerLog.push(`[Recompose] ${prevObserver}.onForgotten() -> cleaned up`);
+          this.forgetting = [];
+          this.recordStep({
+            phase: "DISPATCH",
+            title: `8a. RememberEventDispatcher invokes ${prevObserver}.onForgotten() FIRST`,
+            desc: `forgetting[] is always dispatched BEFORE remembering[] (and in reverse/LIFO order of removal) so the old session cleanly disconnects before the new one connects.`,
+            keyBadge: "onForgotten() (old)",
+            srcLine: 15,
+            lowLine: 19
+          });
+
+          this.observerLog.push(`[Recompose] ${newObserver}.onRemembered() -> Session active!`);
+          this.remembering = [];
+          this.state.activeObserver = newObserver;
+          this.recordStep({
+            phase: "DISPATCH",
+            title: `8b. RememberEventDispatcher invokes ${newObserver}.onRemembered() SECOND`,
+            desc: `remembering[] is dispatched in forward (FIFO) order. ${newObserver} is now active!`,
+            keyBadge: "onRemembered() (new)",
+            srcLine: 15,
+            lowLine: 19
+          });
+        }
+
+        this.composerMode = "idle";
+        this.callStack = [];
+      }
+
+      _recordAbandon() {
+        this.callStack = [
+          "CompositionImpl.abandonChanges()",
+          "RememberEventDispatcher(abandonSet).dispatchAbandons()"
+        ];
+        this.composerMode = "ABANDONED";
+        const abandoned = [...this.abandonSet];
+        abandoned.forEach(obs => {
+          this.observerLog.push(`[Abandon] ${obs}.onAbandoned() -> never reached applyChanges()`);
+        });
+        this.abandonSet = [];
+        this.changes = [];
+        this.insertCells = [];
+        this.insertFixups = [];
+        this.recordStep({
+          phase: "ABANDON",
+          title: "10. abandonChanges() -> insertFixups discarded, onAbandoned() fired!",
+          desc: "Because composition failed/cancelled BEFORE applyChanges(), insertTable and insertFixups are discarded untouched (no UI nodes or slotTable mutations happen), and RememberEventDispatcher(abandonSet).dispatchAbandons() fires onAbandoned()!",
+          keyBadge: "onAbandoned() fired",
+          srcLine: 16,
+          lowLine: 20,
+          routing: {
+            target: "abandonSet -> onAbandoned()",
+            why: "insertFixups never ran because applyChanges() never ran. abandonSet ensures RememberObservers still clean up via onAbandoned()."
+          }
+        });
+        this.callStack = [];
+        this.composerMode = "idle";
+      }
+
+      runAbandonScenario() {
+        this.runInitial({ userId: "alice", filter: "active", showBadge: true, clicks: 0, abortBeforeApply: true });
+      }
+
+      runDisposeScenario() {
+        if (!this.state.composed) {
+          this.runInitial({ userId: "alice", filter: "active", showBadge: true, clicks: 0 });
+        } else {
+          this.steps = [];
+        }
+        const obs = this.state.activeObserver;
+        this.callStack = ["CompositionImpl.dispose()", "slotTable.write { removeGroup() }"];
+        this.composerMode = "DISPOSING";
+        this.forgetting = obs ? [obs] : [];
+        this.recordStep({
+          phase: "DISPOSE",
+          title: "dispose(): Walk SlotTable & collect all RememberObservers",
+          desc: "CompositionImpl.dispose() opens a SlotWriter on slotTable, removes the root group, and passes every RememberObserver found in slots to RememberEventDispatcher.forgetting().",
+          keyBadge: "slotTable cleared",
+          srcLine: 17,
+          lowLine: 21,
+          slotFlash: { 2: "remove" }
+        });
+
+        this.slotGroups = [];
+        this.slotCells = [];
+        this.uiTree = [];
+        if (obs) {
+          this.observerLog.push(`[Dispose] ${obs}.onForgotten() -> composition disposed`);
+        }
+        this.forgetting = [];
+        this.state.disposed = true;
+        this.state.composed = false;
+        this.state.activeObserver = null;
+        this.callStack = [];
+        this.composerMode = "disposed";
+        this.recordStep({
+          phase: "DISPOSE",
+          title: `dispatchRememberObservers() -> ${obs || "observers"}.onForgotten()`,
+          desc: "RememberEventDispatcher flushes forgetting[] in reverse (LIFO) stack order. SlotTable and UI tree are now disposed.",
+          keyBadge: "isDisposed = true",
+          srcLine: 17,
+          lowLine: 21
+        });
+      }
+    }
+
+    // =========================================================================
+    // CONTROLLER & RENDERER
+    // =========================================================================
+    const sim = new MiniComposeSimulator();
+    let currentStepIdx = 0;
+    let codeTab = "lowered";
+    let playTimer = null;
+
+    const el = (id) => document.getElementById(id);
+
+    function loadPreset(name) {
+      stopPlay();
+      document.querySelectorAll(".preset-btn").forEach(b => {
+        b.classList.toggle("pill-active", b.dataset.preset === name);
+      });
+
+      if (name === "initial") {
+        setInputs("alice", "active", true, 0);
+        sim.runInitial({ userId: "alice", filter: "active", showBadge: true, clicks: 0 });
+        currentStepIdx = 0;
+      } else if (name === "same_keys") {
+        sim.runInitial({ userId: "alice", filter: "active", showBadge: true, clicks: 0 });
+        setInputs("alice", "active", true, 1);
+        sim.runRecompose({ userId: "alice", filter: "active", showBadge: true, clicks: 1 });
+        currentStepIdx = 0;
+      } else if (name === "single_key") {
+        sim.runInitial({ userId: "alice", filter: "active", showBadge: true, clicks: 1 });
+        setInputs("bob", "active", true, 1);
+        sim.runRecompose({ userId: "bob", filter: "active", showBadge: true, clicks: 1 });
+        currentStepIdx = 0;
+      } else if (name === "diff_key") {
+        sim.runInitial({ userId: "bob", filter: "active", showBadge: true, clicks: 1 });
+        setInputs("bob", "archived", true, 1);
+        sim.runRecompose({ userId: "bob", filter: "archived", showBadge: true, clicks: 1 });
+        currentStepIdx = 0;
+      } else if (name === "branch_abandon") {
+        sim.runInitial({ userId: "alice", filter: "active", showBadge: true, clicks: 0 });
+        setInputs("alice", "active", false, 0);
+        sim.runRecompose({ userId: "alice", filter: "active", showBadge: false, clicks: 0 });
+        const recomposeSteps = sim.steps;
+        sim.runDisposeScenario();
+        sim.steps = [...recomposeSteps, ...sim.steps];
+        currentStepIdx = 0;
+      }
+      renderStep();
+    }
+
+    function setInputs(userId, filter, showBadge, clicks) {
+      el("inputUserId").value = userId;
+      el("inputFilter").value = filter;
+      el("inputShowBadge").checked = showBadge;
+      sim.state.clicks = clicks;
+      el("clicksReadout").textContent = String(clicks);
+    }
+
+    function escapeHtml(str) {
+      return String(str)
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;");
+    }
+
+    function renderCode(step) {
+      const lines = codeTab === "lowered" ? LOWERED_LINES : SOURCE_LINES;
+      const activeIdx = codeTab === "lowered" ? step.lowLine : step.srcLine;
+      el("codeView").innerHTML = lines.map((line, i) => {
+        const isActive = i === activeIdx;
+        return `<div class="code-line ${isActive ? "active" : ""}"><span class="text-[var(--muted-foreground)] select-none w-5 text-right shrink-0">${i + 1}</span><span>${escapeHtml(line)}</span></div>`;
+      }).join("");
+
+      const activeEl = el("codeView").querySelector(".code-line.active");
+      if (activeEl) {
+        activeEl.scrollIntoView({ block: "nearest" });
+      }
+    }
+
+    function renderListOrEmpty(containerId, items, renderItem, emptyText = "(empty)") {
+      const node = el(containerId);
+      if (!items || items.length === 0) {
+        node.innerHTML = `<div class="text-[var(--muted-foreground)] italic px-2 py-1">${emptyText}</div>`;
+        return;
+      }
+      node.innerHTML = items.map(renderItem).join("");
+    }
+
+    function renderStep() {
+      const total = sim.steps.length;
+      if (total === 0) return;
+      currentStepIdx = Math.max(0, Math.min(currentStepIdx, total - 1));
+      const step = sim.steps[currentStepIdx];
+
+      el("stepCounter").textContent = `Step ${currentStepIdx + 1} / ${total}`;
+      el("stepScrubber").max = String(total - 1);
+      el("stepScrubber").value = String(currentStepIdx);
+      el("phaseBadge").textContent = step.phase;
+      el("stepTitle").textContent = step.title;
+      el("stepDesc").textContent = step.desc;
+      el("stepKeyBadge").textContent = step.keyBadge || step.phase;
+      el("composerModeBadge").textContent = `mode: ${step.composerMode}`;
+      el("clicksReadout").textContent = String(sim.state.clicks);
+
+      renderCode(step);
+
+      // Group Stack (display top-down, newest at top)
+      const reversedGroups = [...step.groupStack].reverse();
+      renderListOrEmpty("groupStackView", reversedGroups, (g, idx) => `
+        <div class="px-2 py-1 rounded border ${idx === 0 ? "border-[var(--primary)] bg-[var(--content)]" : "border-[var(--card-border)] bg-[var(--content)]"} flex items-center justify-between gap-2">
+          <span>${idx === 0 ? "▶ " : ""}${escapeHtml(g.kind)} [${escapeHtml(g.key)}]</span>
+          <span class="text-[var(--muted-foreground)]">${g.mode} @slot ${g.startSlot}</span>
+        </div>
+      `, "(groupStack empty)");
+
+      // Call Stack (top frame first)
+      const reversedCalls = [...step.callStack].reverse();
+      renderListOrEmpty("callStackView", reversedCalls, (frame, idx) => `
+        <div class="px-2 py-1 rounded border ${idx === 0 ? "border-[var(--chart-4)] bg-[var(--content)] font-semibold" : "border-[var(--card-border)] bg-[var(--content)]"}">
+          ${idx === 0 ? "▶ " : ""}${escapeHtml(frame)}
+        </div>
+      `, "(callStack idle)");
+
+      // Cursor
+      el("cursorView").innerHTML = `
+        <div>readerOpen: <span class="font-semibold">${step.readerOpen}</span></div>
+        <div>group: ${step.readerCursor.group} | slot: <span class="text-[var(--primary)] font-semibold">${step.readerCursor.slot}</span></div>
+        <div>end: ${step.readerCursor.end} | parent: ${step.readerCursor.parent}</div>
+      `;
+
+      // Applier Node Stack
+      renderListOrEmpty("applierStackView", [...step.applierStack].reverse(), (n, idx) => `
+        <div class="px-1.5 py-0.5 rounded border border-[var(--card-border)]">${idx === 0 ? "▶ " : ""}${escapeHtml(n)}</div>
+      `, "(empty)");
+
+      // SlotTable Groups
+      renderListOrEmpty("slotGroupsView", step.slotGroups, (g) => `
+        <div class="px-2 py-1 rounded bg-[var(--content)] border border-[var(--card-border)] flex items-center justify-between gap-2">
+          <span>[${g.idx}] ${escapeHtml(g.kind)} (${escapeHtml(g.key)})</span>
+          <span class="text-[var(--muted-foreground)]">slots:${g.slots} nodes:${g.nodes}</span>
+        </div>
+      `, "(slotTable empty — not yet committed)");
+
+      // SlotTable Slots
+      renderListOrEmpty("slotCellsView", step.slotCells, (c, i) => {
+        const flashCls = c.flash ? `slot-flash-${c.flash}` : "";
+        const tag = c.flash ? `<span class="uppercase font-semibold ml-1">[${c.flash}]</span>` : "";
+        return `
+          <div class="px-2 py-1 rounded bg-[var(--content)] border border-[var(--card-border)] flex items-center justify-between gap-2 ${flashCls}">
+            <span class="truncate">[${i}] <span class="text-[var(--muted-foreground)]">${escapeHtml(c.label)}:</span> ${escapeHtml(c.value)}</span>
+            <span class="shrink-0 text-[var(--muted-foreground)]">${c.kind}${tag}</span>
+          </div>
+        `;
+      }, "(no slots committed yet)");
+
+      // insertTable + insertFixups + routing callout
+      el("insertTableBadge").textContent = step.insertOpen ? "SlotWriter OPEN" : "closed";
+      if (step.routingDecision) {
+        el("routingTargetBadge").textContent = step.routingDecision.target;
+        el("routingWhyText").textContent = step.routingDecision.why;
+      }
+      renderListOrEmpty("insertCellsView", step.insertCells, (c, i) => {
+        const flashCls = c.flash ? `slot-flash-${c.flash}` : "";
+        const fixupTag = c.fixup
+          ? `<span class="px-1 rounded border border-[var(--warning)] text-[var(--warning)]">+ fixup</span>`
+          : `<span class="text-[var(--muted-foreground)]">slot only</span>`;
+        return `
+          <div class="px-2 py-1 rounded bg-[var(--content)] border border-[var(--card-border)] flex items-center justify-between gap-2 ${flashCls}">
+            <span class="truncate">[${i}] <span class="text-[var(--muted-foreground)]">${escapeHtml(c.label)}:</span> ${escapeHtml(c.value)}</span>
+            <span class="shrink-0 flex items-center gap-1.5">${fixupTag}</span>
+          </div>
+        `;
+      }, "(staging buffer empty)");
+
+      const fixups = step.insertFixups || [];
+      el("insertFixupBadge").textContent = `${fixups.length} fixups`;
+      renderListOrEmpty("insertFixupsView", fixups, (op, i) => `
+        <div class="px-2 py-1 rounded bg-[var(--content)] border border-[var(--warning)]">
+          ${i + 1}. ${escapeHtml(op)}
+        </div>
+      `, "(insertFixups empty)");
+
+      // ChangeList
+      el("changeCountBadge").textContent = `${step.changes.length} pending`;
+      renderListOrEmpty("changeListView", step.changes, (op, i) => `
+        <div class="px-2 py-1 rounded bg-[var(--content)] border border-[var(--card-border)]">
+          ${i + 1}. ${escapeHtml(op)}
+        </div>
+      `, "(ChangeList empty)");
+
+      // RememberEventDispatcher
+      renderListOrEmpty("abandonSetView", step.abandonSet, (x) => `<div class="truncate">• ${escapeHtml(x)}</div>`, "empty");
+      renderListOrEmpty("forgettingView", [...step.forgetting].reverse(), (x) => `<div class="truncate">• ${escapeHtml(x)}</div>`, "empty");
+      renderListOrEmpty("rememberingView", step.remembering, (x) => `<div class="truncate">• ${escapeHtml(x)}</div>`, "empty");
+
+      // Observer Callback Log
+      renderListOrEmpty("observerLogView", step.observerLog, (line) => {
+        let colorCls = "text-[var(--foreground)]";
+        if (line.includes("onRemembered")) colorCls = "text-[var(--success)]";
+        else if (line.includes("onForgotten")) colorCls = "text-[var(--error)]";
+        else if (line.includes("onAbandoned")) colorCls = "text-[var(--warning)]";
+        return `<div class="px-2 py-1 rounded bg-[var(--content)] border border-[var(--card-border)] ${colorCls}">${escapeHtml(line)}</div>`;
+      }, "(no RememberObserver callbacks invoked yet)");
+
+      // UI Tree
+      renderListOrEmpty("uiTreeView", step.uiTree, (line) => `
+        <div class="px-2 py-0.5 rounded bg-[var(--content)] border border-[var(--card-border)] whitespace-pre">${escapeHtml(line)}</div>
+      `, "(UI tree not committed yet)");
+    }
+
+    function stopPlay() {
+      if (playTimer) {
+        clearInterval(playTimer);
+        playTimer = null;
+      }
+      el("btnPlay").textContent = "Play";
+    }
+
+    function togglePlay() {
+      if (playTimer) {
+        stopPlay();
+        return;
+      }
+      if (currentStepIdx >= sim.steps.length - 1) {
+        currentStepIdx = 0;
+      }
+      el("btnPlay").textContent = "Pause";
+      const speed = Number(el("playSpeed").value) || 700;
+      playTimer = setInterval(() => {
+        if (currentStepIdx < sim.steps.length - 1) {
+          currentStepIdx += 1;
+          renderStep();
+        } else {
+          stopPlay();
+        }
+      }, speed);
+    }
+
+    // Wire events
+    document.querySelectorAll(".preset-btn").forEach(btn => {
+      btn.addEventListener("click", () => loadPreset(btn.dataset.preset));
+    });
+
+    el("btnFirst").addEventListener("click", () => { stopPlay(); currentStepIdx = 0; renderStep(); });
+    el("btnPrev").addEventListener("click", () => { stopPlay(); currentStepIdx -= 1; renderStep(); });
+    el("btnNext").addEventListener("click", () => { stopPlay(); currentStepIdx += 1; renderStep(); });
+    el("btnLast").addEventListener("click", () => { stopPlay(); currentStepIdx = sim.steps.length - 1; renderStep(); });
+    el("btnPlay").addEventListener("click", togglePlay);
+    el("stepScrubber").addEventListener("input", (e) => { stopPlay(); currentStepIdx = Number(e.target.value); renderStep(); });
+    el("playSpeed").addEventListener("change", () => { if (playTimer) { stopPlay(); togglePlay(); } });
+
+    el("tabLowered").addEventListener("click", () => {
+      codeTab = "lowered";
+      el("tabLowered").classList.add("pill-active");
+      el("tabSource").classList.remove("pill-active");
+      renderStep();
+    });
+    el("tabSource").addEventListener("click", () => {
+      codeTab = "source";
+      el("tabSource").classList.add("pill-active");
+      el("tabLowered").classList.remove("pill-active");
+      renderStep();
+    });
+
+    el("btnIncClicks").addEventListener("click", () => {
+      sim.state.clicks += 1;
+      el("clicksReadout").textContent = String(sim.state.clicks);
+    });
+
+    el("btnRunRecompose").addEventListener("click", () => {
+      stopPlay();
+      document.querySelectorAll(".preset-btn").forEach(b => b.classList.remove("pill-active"));
+      sim.runRecompose({
+        userId: el("inputUserId").value,
+        filter: el("inputFilter").value,
+        showBadge: el("inputShowBadge").checked,
+        clicks: sim.state.clicks
+      });
+      currentStepIdx = 0;
+      renderStep();
+    });
+
+    el("btnRunAbandon").addEventListener("click", () => {
+      stopPlay();
+      document.querySelectorAll(".preset-btn").forEach(b => b.classList.remove("pill-active"));
+      setInputs(el("inputUserId").value, el("inputFilter").value, el("inputShowBadge").checked, 0);
+      sim.runInitial({
+        userId: el("inputUserId").value,
+        filter: el("inputFilter").value,
+        showBadge: el("inputShowBadge").checked,
+        clicks: 0,
+        abortBeforeApply: true
+      });
+      currentStepIdx = 0;
+      renderStep();
+    });
+
+    el("btnRunDispose").addEventListener("click", () => {
+      stopPlay();
+      document.querySelectorAll(".preset-btn").forEach(b => b.classList.remove("pill-active"));
+      sim.runDisposeScenario();
+      currentStepIdx = 0;
+      renderStep();
+    });
+
+    el("btnResetAll").addEventListener("click", () => loadPreset("initial"));
+    el("btnArchitecture").addEventListener("click", () => el("archPanel").classList.toggle("hidden"));
+    el("btnCloseArch").addEventListener("click", () => el("archPanel").classList.add("hidden"));
+
+    // Initialize default view
+    loadPreset("initial");
+  </script>
+</body>
+</html>
